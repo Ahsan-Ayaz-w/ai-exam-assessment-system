@@ -23,7 +23,6 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    /* Clean daylight background & dark legible text everywhere */
     .stApp {
         background-color: #f8fafc !important;
         color: #0f172a !important;
@@ -31,7 +30,6 @@ st.markdown("""
     .stApp p, .stApp span, .stApp label, .stApp li, .stApp h1, .stApp h2, .stApp h3, .stApp h4 {
         color: #0f172a !important;
     }
-    /* Light, readable sidebar */
     section[data-testid="stSidebar"] {
         background-color: #e2e8f0 !important;
         border-right: 1px solid #cbd5e1;
@@ -49,7 +47,6 @@ st.markdown("""
         color: #0f172a !important;
         border: 1px solid #94a3b8 !important;
     }
-    /* Top Hero Banner */
     .banner-card {
         background: linear-gradient(120deg, #0d9488 0%, #0284c7 100%);
         padding: 1.6rem 2rem;
@@ -63,7 +60,6 @@ st.markdown("""
         color: #ffffff !important;
         margin: 0;
     }
-    /* Feature Info Panels */
     .info-panel {
         background-color: #ffffff;
         padding: 1.3rem;
@@ -84,7 +80,6 @@ st.markdown("""
         font-size: 0.95rem;
         margin-bottom: 0;
     }
-    /* Dashboard Metric Cards */
     div[data-testid="stMetric"] {
         background-color: #ffffff;
         border: 1px solid #cbd5e1;
@@ -101,7 +96,6 @@ st.markdown("""
         color: #0d9488 !important;
         font-weight: 700;
     }
-    /* File Uploader Dropzone */
     section[data-testid="stFileUploaderDropzone"] {
         background-color: #ffffff !important;
         border: 2px dashed #94a3b8 !important;
@@ -112,7 +106,6 @@ st.markdown("""
     section[data-testid="stFileUploaderDropzone"] button {
         color: #0f172a !important;
     }
-    /* Primary Buttons */
     button[kind="primary"] {
         background-color: #0d9488 !important;
         border: none !important;
@@ -121,7 +114,6 @@ st.markdown("""
         color: #ffffff !important;
         font-weight: 600;
     }
-    /* Secondary & Download Buttons */
     button[kind="secondary"],
     div[data-testid="stDownloadButton"] button {
         background-color: #ffffff !important;
@@ -146,7 +138,7 @@ def get_api_key():
 
 API_KEY = get_api_key()
 
-# 3. Private Per-User Browser Session Storage (Isolated per Visitor)
+# 3. Private Per-User Browser Session Storage
 if "graded_records" not in st.session_state:
     st.session_state.graded_records = []
 if "school_name" not in st.session_state:
@@ -158,7 +150,45 @@ if "subject_name" not in st.session_state:
 if "class_grade" not in st.session_state:
     st.session_state.class_grade = "Grade 9 - A"
 
-# 4. Grading & Result Card Generators (Fair Rubric Matching + Strong Retry Protection)
+# 4. Auto-Discover Active Models Available on Your API Key
+@st.cache_data(ttl=600)
+def get_available_gemini_models(api_key):
+    fallback_defaults = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-2.0-flash"]
+    if not api_key or api_key == "PASTE_YOUR_AQ_KEY_HERE":
+        return fallback_defaults
+    try:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                headers={"x-goog-api-key": api_key}
+            )
+        )
+        discovered = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            short_name = name.replace("models/", "")
+            methods = getattr(m, "supported_generation_methods", []) or []
+            if "gemini" in short_name and (not methods or "generateContent" in methods):
+                if "embedding" not in short_name and "imagen" not in short_name and "veo" not in short_name and "tts" not in short_name:
+                    discovered.append(short_name)
+
+        # Rank best vision-capable models first
+        priority_keywords = ["3.5-flash", "3-flash", "2.5-pro", "2.5-flash", "2.0-flash", "flash", "pro"]
+        ranked = []
+        for kw in priority_keywords:
+            for d in discovered:
+                if kw in d and d not in ranked:
+                    ranked.append(d)
+        for d in discovered:
+            if d not in ranked:
+                ranked.append(d)
+
+        return ranked[:5] if ranked else fallback_defaults
+    except Exception:
+        return fallback_defaults
+
+# 5. Grading & Result Card Generators (Supports 1 or Multiple Students per Page/Image!)
 def calculate_grade_and_status(obtained, maximum):
     if maximum <= 0:
         return 0.0, "F", "FAIL"
@@ -178,7 +208,7 @@ def calculate_grade_and_status(obtained, maximum):
     status = "PASS" if pct >= 40 else "FAIL"
     return pct, grade, status
 
-def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mime):
+def evaluate_page_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mime, models_list):
     client = genai.Client(
         api_key=API_KEY,
         http_options=types.HttpOptions(
@@ -191,49 +221,46 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
     You are a fair, accurate, and impartial school exam evaluator.
     You are given TWO files:
     1. First file: The Teacher's Question Paper and Marking Key / Rubric.
-    2. Second file: A Student's Answer Sheet (the image may be rotated sideways—read it in its natural orientation).
+    2. Second file: Student Answer Sheet(s) (may contain 1 student OR multiple students on the same page/scan, and may be rotated sideways).
 
     Grading Rules (CRITICAL):
-    - Extract student details written at the top of the sheet (Name, Roll Number, Class, Date). If missing, write "Not Mentioned".
+    - Detect EVERY distinct student answer sheet visible in the second file. Return a JSON list inside "evaluations" with one entry per student found.
+    - Extract student details written at the top of each sheet (Name, Roll Number, Class). If missing, write "Not Mentioned".
     - Transcribe every handwritten answer accurately, including chemical formulas (e.g., H2O, CO2) and crossed-out text.
     - Grade strictly according to the point breakdown in the Marking Key / Rubric:
-      * AWARD FULL MARKS for any component where the student provides an accepted synonym, equivalent scientific phrasing, or valid chemical formula listed in the rubric (for example, if the rubric says "Sunlight / Light energy", writing "Sunlight" or "Light" earns full marks; writing "H2O" earns full marks for "Water").
+      * AWARD FULL MARKS for any component where the student provides an accepted synonym, equivalent scientific phrasing, or valid chemical formula listed in the rubric.
       * NEVER invent extra unstated requirements or deduct marks when all rubric criteria are satisfied.
       * ONLY deduct marks when a required concept, point, unit, or definition from the rubric is genuinely missing, incomplete, or scientifically incorrect.
-    - For each question, return:
-      * Question Number & Topic
-      * Transcribed Student Answer
-      * Maximum Marks
-      * Obtained Marks
-      * Clear reason for marks awarded or deducted
-    - Provide a concise, constructive examiner remark.
 
-    Return ONLY valid JSON matching this schema:
+    Return ONLY valid JSON matching this exact schema:
     {
-      "student_info": {
-        "name": "string",
-        "roll_no": "string",
-        "additional_details": "string"
-      },
-      "questions": [
+      "evaluations": [
         {
-          "q_no": "Q1",
-          "question_summary": "string",
-          "transcribed_answer": "string",
-          "max_marks": 5.0,
-          "obtained_marks": 5.0,
-          "deduction_reason": "string"
+          "student_info": {
+            "name": "string",
+            "roll_no": "string",
+            "additional_details": "string"
+          },
+          "questions": [
+            {
+              "q_no": "Q1",
+              "question_summary": "string",
+              "transcribed_answer": "string",
+              "max_marks": 5.0,
+              "obtained_marks": 5.0,
+              "deduction_reason": "string"
+            }
+          ],
+          "teacher_remarks": "string"
         }
-      ],
-      "teacher_remarks": "string"
+      ]
     }
     """
 
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
     last_error = None
 
-    for model_name in models_to_try:
-        for attempt in range(4):
+    for model_name in models_list:
+        for attempt in range(3):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -249,33 +276,45 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
                 )
                 raw = json.loads(response.text)
 
-                total_max = sum(float(q["max_marks"]) for q in raw["questions"])
-                total_obt = sum(float(q["obtained_marks"]) for q in raw["questions"])
-                pct, grade, status = calculate_grade_and_status(total_obt, total_max)
+                # Support both {"evaluations": [...]} and single-object fallback
+                eval_list = raw.get("evaluations") if isinstance(raw, dict) and "evaluations" in raw else [raw]
+                results = []
 
-                return {
-                    "student_info": raw["student_info"],
-                    "questions": raw["questions"],
-                    "summary": {
-                        "total_max_marks": total_max,
-                        "total_obtained_marks": total_obt,
-                        "percentage": pct,
-                        "grade": grade,
-                        "status": status,
-                        "teacher_remarks": raw.get("teacher_remarks", "Evaluated strictly per rubric.")
-                    },
-                    "evaluated_at": datetime.now().strftime("%d-%b-%Y %I:%M %p")
-                }
+                for item in eval_list:
+                    questions = item.get("questions", [])
+                    total_max = sum(float(q.get("max_marks", 0)) for q in questions)
+                    total_obt = sum(float(q.get("obtained_marks", 0)) for q in questions)
+                    pct, grade, status = calculate_grade_and_status(total_obt, total_max)
+
+                    results.append({
+                        "student_info": item.get("student_info", {"name": "Unknown", "roll_no": "N/A"}),
+                        "questions": questions,
+                        "summary": {
+                            "total_max_marks": total_max,
+                            "total_obtained_marks": total_obt,
+                            "percentage": pct,
+                            "grade": grade,
+                            "status": status,
+                            "teacher_remarks": item.get("teacher_remarks", "Evaluated strictly per rubric.")
+                        },
+                        "evaluated_at": datetime.now().strftime("%d-%b-%Y %I:%M %p"),
+                        "model_used": model_name
+                    })
+                return results
+
             except Exception as e:
                 last_error = e
                 err_str = str(e)
-                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                # If model is 404 Not Found / deprecated, skip immediately to next model
+                if "404" in err_str or "NOT_FOUND" in err_str or "not found" in err_str.lower():
+                    break
+                # If 503 overloaded or 429 rate limit, wait and retry
+                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     time.sleep(3 * (attempt + 1))
                     continue
-                else:
-                    raise e
+                raise e
 
-    raise RuntimeError(f"All models are temporarily busy. Last error: {last_error}")
+    raise RuntimeError(f"Could not evaluate after trying models {models_list}. Last error: {last_error}")
 
 def build_single_card_body(record, school, exam, subject, grade_class):
     student = record["student_info"]
@@ -383,7 +422,9 @@ def generate_printable_document(records, school, exam, subject, grade_class, tit
     </html>
     """
 
-# 5. Sidebar Navigation & Institution Settings
+# 6. Sidebar Navigation & Institution Settings
+active_models = get_available_gemini_models(API_KEY)
+
 with st.sidebar:
     st.markdown("## 🎓 Exam Assessment")
     st.divider()
@@ -405,6 +446,7 @@ with st.sidebar:
     st.session_state.class_grade = st.text_input("Class / Section", value=st.session_state.class_grade)
 
     st.divider()
+    st.caption(f"Active AI Engine: **{active_models[0]}**")
     st.caption(f"Session Records: **{len(st.session_state.graded_records)}**")
     if st.session_state.graded_records:
         if st.button("Clear Session Records", use_container_width=True):
@@ -509,26 +551,34 @@ elif page == "📝 Evaluate Papers & Merit List":
                         writer.add_page(pdf_page)
                         buf = io.BytesIO()
                         writer.write(buf)
-                        papers_queue.append((f"{s_file.name} (Page {page_idx + 1})", buf.getvalue(), "application/pdf"))
+                        papers_queue.append((f"{s_file.name} — Page {page_idx + 1}", buf.getvalue(), "application/pdf"))
                 else:
                     papers_queue.append((s_file.name, s_file.getvalue(), s_file.type))
 
+            st.info(f"Detected **{len(papers_queue)} total page(s)/image(s)** to process using **{active_models[0]}**.")
             progress_bar = st.progress(0)
             status_text = st.empty()
+            succeeded_pages = 0
+            failed_pages = []
 
             for idx, (label, p_bytes, p_mime) in enumerate(papers_queue):
-                status_text.text(f"Evaluating paper {idx + 1} of {len(papers_queue)}: {label}...")
+                status_text.text(f"Evaluating page {idx + 1} of {len(papers_queue)}: {label}...")
                 try:
-                    rec = evaluate_paper_with_ai(rubric_bytes, rubric_mime, p_bytes, p_mime)
-                    st.session_state.graded_records.append(rec)
+                    student_results = evaluate_page_with_ai(rubric_bytes, rubric_mime, p_bytes, p_mime, active_models)
+                    st.session_state.graded_records.extend(student_results)
+                    succeeded_pages += 1
                 except Exception as e:
-                    st.error(f"Error on {label}: {e}")
+                    failed_pages.append((label, str(e)))
                 progress_bar.progress((idx + 1) / len(papers_queue))
                 if idx < len(papers_queue) - 1:
-                    time.sleep(2.0)
+                    time.sleep(2.5)
 
-            status_text.text("Evaluation complete.")
-            st.success(f"Successfully evaluated {len(papers_queue)} paper(s)!")
+            status_text.text("Batch run finished.")
+            if succeeded_pages > 0:
+                st.success(f"Evaluated {succeeded_pages} of {len(papers_queue)} page(s) successfully!")
+            if failed_pages:
+                for f_label, f_err in failed_pages:
+                    st.error(f"Failed on {f_label}: {f_err}")
 
     if st.session_state.graded_records:
         st.markdown("---")
@@ -544,13 +594,13 @@ elif page == "📝 Evaluate Papers & Merit List":
         for rank, r in enumerate(sorted_records, start=1):
             merit_rows.append({
                 "Rank": rank,
-                "Roll No": r["student_info"].get("roll_no", "N/A"),
-                "Student Name": r["student_info"].get("name", "Unknown"),
-                "Obtained Marks": r["summary"]["total_obtained_marks"],
-                "Max Marks": r["summary"]["total_max_marks"],
-                "Percentage (%)": r["summary"]["percentage"],
-                "Grade": r["summary"]["grade"],
-                "Status": r["summary"]["status"]
+                "Roll No": str(r["student_info"].get("roll_no", "N/A")),
+                "Student Name": str(r["student_info"].get("name", "Unknown")),
+                "Obtained Marks": float(r["summary"]["total_obtained_marks"]),
+                "Max Marks": float(r["summary"]["total_max_marks"]),
+                "Percentage (%)": float(r["summary"]["percentage"]),
+                "Grade": str(r["summary"]["grade"]),
+                "Status": str(r["summary"]["status"])
             })
 
         df_merit = pd.DataFrame(merit_rows)
@@ -560,7 +610,8 @@ elif page == "📝 Evaluate Papers & Merit List":
             use_container_width=True,
             hide_index=True,
             on_select="rerun",
-            selection_mode="single-row"
+            selection_mode="single-row",
+            key=f"merit_table_{len(df_merit)}"
         )
 
         dl_col1, dl_col2 = st.columns(2)
@@ -594,7 +645,7 @@ elif page == "📝 Evaluate Papers & Merit List":
         selected_rows = event.selection.rows if event and hasattr(event, "selection") else []
         chosen_idx = selected_rows[0] if selected_rows else (0 if len(sorted_records) == 1 else None)
 
-        if chosen_idx is not None:
+        if chosen_idx is not None and chosen_idx < len(sorted_records):
             chosen_student = sorted_records[chosen_idx]
             s_info = chosen_student["student_info"]
             s_sum = chosen_student["summary"]
