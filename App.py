@@ -2,18 +2,16 @@ import streamlit as st
 from google import genai
 from google.genai import types
 import json
-import os
 import io
 import time
 import pandas as pd
 from datetime import datetime
 from pypdf import PdfReader, PdfWriter
 
- 
+# ==========================================================
+# PASTE YOUR API KEY INSIDE THE QUOTES BELOW (FOR LOCAL RUN):
 LOCAL_API_KEY = "PASTE_YOUR_AQ_KEY_HERE"
-
- 
-DATA_FILE = "graded_records.json"
+# ==========================================================
 
 # 1. Page Configuration & Clean Light Theme
 st.set_page_config(
@@ -148,25 +146,9 @@ def get_api_key():
 
 API_KEY = get_api_key()
 
-# 3. Persistent Storage Helpers
-def load_records():
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
-
-def save_records(records):
-    try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(records, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        st.warning(f"Could not save records to disk: {e}")
-
+# 3. Private Per-User Browser Session Storage (Isolated per Visitor)
 if "graded_records" not in st.session_state:
-    st.session_state.graded_records = load_records()
+    st.session_state.graded_records = []
 if "school_name" not in st.session_state:
     st.session_state.school_name = "Lahore Model High School"
 if "exam_title" not in st.session_state:
@@ -176,7 +158,7 @@ if "subject_name" not in st.session_state:
 if "class_grade" not in st.session_state:
     st.session_state.class_grade = "Grade 9 - A"
 
-# 4. Grading & Result Card Generators (With Auto-Retry & Fallback for 503 Spikes)
+# 4. Grading & Result Card Generators (Fair Rubric Matching + Strong Retry Protection)
 def calculate_grade_and_status(obtained, maximum):
     if maximum <= 0:
         return 0.0, "F", "FAIL"
@@ -206,22 +188,25 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
     )
 
     prompt = """
-    You are an impartial school exam evaluator.
+    You are a fair, accurate, and impartial school exam evaluator.
     You are given TWO files:
     1. First file: The Teacher's Question Paper and Marking Key / Rubric.
-    2. Second file: A Student's Answer Sheet.
+    2. Second file: A Student's Answer Sheet (the image may be rotated sideways—read it in its natural orientation).
 
-    Tasks:
+    Grading Rules (CRITICAL):
     - Extract student details written at the top of the sheet (Name, Roll Number, Class, Date). If missing, write "Not Mentioned".
-    - Transcribe every handwritten answer accurately, including crossed-out text.
-    - Grade each question strictly according to the Marking Key / Rubric.
+    - Transcribe every handwritten answer accurately, including chemical formulas (e.g., H2O, CO2) and crossed-out text.
+    - Grade strictly according to the point breakdown in the Marking Key / Rubric:
+      * AWARD FULL MARKS for any component where the student provides an accepted synonym, equivalent scientific phrasing, or valid chemical formula listed in the rubric (for example, if the rubric says "Sunlight / Light energy", writing "Sunlight" or "Light" earns full marks; writing "H2O" earns full marks for "Water").
+      * NEVER invent extra unstated requirements or deduct marks when all rubric criteria are satisfied.
+      * ONLY deduct marks when a required concept, point, unit, or definition from the rubric is genuinely missing, incomplete, or scientifically incorrect.
     - For each question, return:
       * Question Number & Topic
       * Transcribed Student Answer
       * Maximum Marks
       * Obtained Marks
       * Clear reason for marks awarded or deducted
-    - Provide a concise examiner remark.
+    - Provide a concise, constructive examiner remark.
 
     Return ONLY valid JSON matching this schema:
     {
@@ -236,7 +221,7 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
           "question_summary": "string",
           "transcribed_answer": "string",
           "max_marks": 5.0,
-          "obtained_marks": 4.0,
+          "obtained_marks": 5.0,
           "deduction_reason": "string"
         }
       ],
@@ -248,7 +233,7 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
     last_error = None
 
     for model_name in models_to_try:
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -259,7 +244,7 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
                     ],
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.1
+                        temperature=0.0
                     )
                 )
                 raw = json.loads(response.text)
@@ -285,7 +270,7 @@ def evaluate_paper_with_ai(rubric_bytes, rubric_mime, student_bytes, student_mim
                 last_error = e
                 err_str = str(e)
                 if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
-                    time.sleep(2.5)
+                    time.sleep(3 * (attempt + 1))
                     continue
                 else:
                     raise e
@@ -420,16 +405,14 @@ with st.sidebar:
     st.session_state.class_grade = st.text_input("Class / Section", value=st.session_state.class_grade)
 
     st.divider()
-    st.caption(f"Saved Records: **{len(st.session_state.graded_records)}**")
+    st.caption(f"Session Records: **{len(st.session_state.graded_records)}**")
     if st.session_state.graded_records:
-        if st.button("Clear Saved Records", use_container_width=True):
+        if st.button("Clear Session Records", use_container_width=True):
             st.session_state.graded_records = []
-            if os.path.exists(DATA_FILE):
-                os.remove(DATA_FILE)
             st.rerun()
 
 if not API_KEY or API_KEY == "PASTE_YOUR_AQ_KEY_HERE":
-    st.error("API key missing. Add your key on Line 14 of `app.py` or in `.streamlit/secrets.toml`.")
+    st.error("API key missing. Add your key on Line 13 of `app.py` or in `.streamlit/secrets.toml`.")
 
 # ==========================================================
 # SCREEN 1: DASHBOARD
@@ -538,12 +521,11 @@ elif page == "📝 Evaluate Papers & Merit List":
                 try:
                     rec = evaluate_paper_with_ai(rubric_bytes, rubric_mime, p_bytes, p_mime)
                     st.session_state.graded_records.append(rec)
-                    save_records(st.session_state.graded_records)
                 except Exception as e:
                     st.error(f"Error on {label}: {e}")
                 progress_bar.progress((idx + 1) / len(papers_queue))
                 if idx < len(papers_queue) - 1:
-                    time.sleep(1.5)
+                    time.sleep(2.0)
 
             status_text.text("Evaluation complete.")
             st.success(f"Successfully evaluated {len(papers_queue)} paper(s)!")
